@@ -24,6 +24,8 @@
   --me-text: #FFFFFF;
   --pickle-bg: #E8F0FE;
   --muse-bg: #F1EAFE;
+  --claude: #C2622D;
+  --claude-bg: #FCEEE6;
   --shadow: 0 8px 28px rgb(0 0 0 / .14);
   --safe: env(safe-area-inset-bottom, 0px);
 }
@@ -35,7 +37,7 @@
     --red: #FF8A80; --amber: #FFCC66; --green: #6FD3A0;
     --blue: #93C5FD; --purple: #C4B5FD;
     --me-bubble: #F4F5F7; --me-text: #111214;
-    --pickle-bg: #1E2A3A; --muse-bg: #2A2238;
+    --pickle-bg: #1E2A3A; --muse-bg: #2A2238; --claude: #E08A5B; --claude-bg: #36251C;
   }
 }
 * { box-sizing: border-box; }
@@ -105,10 +107,12 @@ main.scroll-area {
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
 .dot.pickle { background: var(--blue); }
 .dot.muse { background: var(--purple); }
+.dot.claude { background: var(--claude); }
 .bubble { padding: 10px 12px; border-radius: 16px; background: var(--fill); white-space: pre-wrap; min-height: 44px; text-align: left; width: 100%; display: block; }
 .msg-row.mine .bubble { background: var(--me-bubble); color: var(--me-text); }
 .msg-row.from-pickle .bubble { background: var(--pickle-bg); }
 .msg-row.from-muse .bubble { background: var(--muse-bg); }
+.msg-row.from-claude .bubble { background: var(--claude-bg); }
 .bubble .kind { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 999px; background: rgb(0 0 0 / .08); color: inherit; opacity: .72; margin: 0 6px 4px 0; }
 .bubble .stat { font-size: 11px; opacity: .68; margin-left: 6px; }
 .bubble .warnline { font-size: 11px; color: var(--red); margin-top: 4px; }
@@ -282,6 +286,7 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
           <button type="button" data-to="둘 다" class="on">모두</button>
           <button type="button" data-to="피클">피클</button>
           <button type="button" data-to="뮤즈">뮤즈</button>
+          <button type="button" data-to="클로드" id="toClaude" style="display:none">클로드</button>
         </div>
         <span id="replyChipWrap"></span>
       </div>
@@ -346,6 +351,8 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
     setupInfo: null,
     form: { token: "", page: "", pass: "" },
     museCandidate: "",
+    claudeCandidate: "",
+    claudeSeat: false,
     hasMore: false,
     oldestCursor: "",
     cursor: "",
@@ -410,6 +417,7 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
     var next = Math.min(120, Math.max(44, inp.scrollHeight));
     inp.style.height = next + "px";
   }
+  var ROLE = { "피클": "pickle", "뮤즈": "muse", "클로드": "claude" };
   function el(tag, cls, text) {
     var e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -553,6 +561,8 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
     if (d.memory) S.memory = d.memory;
     if (d.setup_info) S.setupInfo = d.setup_info;
     if (typeof d.muse_candidate === "string") S.museCandidate = d.muse_candidate;
+    if (typeof d.claude_candidate === "string") S.claudeCandidate = d.claude_candidate;
+    if (typeof d.claude_seat === "boolean") S.claudeSeat = d.claude_seat;
     if (S.status) S.cursor = S.cursor || "";
     renderAll();
   }
@@ -846,21 +856,22 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
       }
       var rowCls = "msg-row";
       if (m.sender === "나") rowCls += " mine";
-      else if (m.sender === "피클") rowCls += " from-pickle";
-      else if (m.sender === "뮤즈") rowCls += " from-muse";
+      else if (ROLE[m.sender]) rowCls += " from-" + ROLE[m.sender];
       var row = el("div", rowCls);
       var box = el("div", "msg");
       var meta = el("div", "msg-meta");
       if (m.sender !== "나") {
-        meta.appendChild(el("span", "dot " + (m.sender === "피클" ? "pickle" : "muse")));
+        meta.appendChild(el("span", "dot " + (ROLE[m.sender] || "")));
       }
       meta.appendChild(el("span", "", senderLabel(m)));
       meta.appendChild(el("span", "", m.created_kst || ""));
       if (m.verified === false) meta.appendChild(el("span", "tag attn", "미인증"));
       if (m.sender === "나") {
         var parts = [];
-        if (m.pickle_status) parts.push("피클 " + m.pickle_status);
-        if (m.muse_status) parts.push("뮤즈 " + m.muse_status);
+        Object.keys(ROLE).forEach(function (name) {
+          var one = m[ROLE[name] + "_status"];
+          if (one) parts.push(name + " " + one);
+        });
         if (parts.length) meta.appendChild(el("span", "", parts.join(" · ")));
       }
       box.appendChild(meta);
@@ -869,7 +880,7 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
       if (kindLabel(m)) bubble.appendChild(el("span", "kind", kindLabel(m)));
       bubble.appendChild(document.createTextNode(m.content || ""));
       if (m.sender !== "나") {
-        var stt = m.sender === "피클" ? m.pickle_status : m.muse_status;
+        var stt = m[ROLE[m.sender] + "_status"];
         if (stt) bubble.appendChild(el("span", "stat", stt));
       }
       if (m.task_status) bubble.appendChild(el("div", "stat", "업무: " + m.task_status + (m.due ? " · 기한 " + m.due : "")));
@@ -957,6 +968,9 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
       chip.appendChild(x);
       wrap.appendChild(chip);
     }
+    var claudeOn = !!(S.status && S.status.claude_connected);
+    $("toClaude").style.display = claudeOn ? "" : "none";
+    if (!claudeOn && S.to === "클로드") S.to = "둘 다";
     Array.prototype.forEach.call($("toSeg").children, function (b) {
       b.classList.toggle("on", b.getAttribute("data-to") === S.to);
     });
@@ -991,6 +1005,7 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
         renderComposer();
         refreshAll().then(function () { scrollChatToBottom(true); });
         if (d.deduped) toast("이미 보낸 글이에요 (같은 글ID로 확인)");
+        else if (body.to === "클로드") toast("클로드 앱에서 \"단톡방 확인해\"라고 말하면 답해요");
       } else if (passStopped(d)) {
         renderComposer();
       } else if (d && d.error === "sensitive") {
@@ -1298,6 +1313,44 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
     return box;
   }
 
+  // 클로드는 고르고 싶을 때만 부르는 멤버라, 처음 세팅과 따로 둔다
+  function claudeCard(info) {
+    var on = !!info.creator_ids.claude;
+    var c = el("div", "card");
+    c.id = "claudeCard";
+    c.appendChild(el("h2", "", "클로드 부르기 (선택)"));
+    function button(text, id, fn, main) {
+      var b = el("button", "btn" + (main ? " key" : ""), text);
+      b.type = "button"; b.id = id; b.style.marginTop = "8px";
+      b.addEventListener("click", fn);
+      c.appendChild(b);
+    }
+    if (on) {
+      c.appendChild(el("div", "sub", "클로드가 방에 있어요. 자동으로 깨어나지 않으니, 답이 필요하면 클로드 앱에서 \"단톡방 확인해\"라고 말하세요."));
+      if (info.creator_ids.muse) c.appendChild(el("div", "sub", "뮤즈에게도 알려야 해요. 아래 '뮤즈에게 보낼 글'을 한 번 보내 주세요."));
+      return c;
+    }
+    if (!S.claudeSeat) {
+      c.appendChild(el("div", "sub", "완성본을 마지막으로 검수할 클로드의 자리를 노션 표에 만들어요. '클로드 상태' 칸과 신호 행이 하나씩 생기고, 있던 글은 그대로예요."));
+      button("클로드 자리 만들기", "claudeSeat", function () { runSetup({ add_claude: true }, "클로드 자리를 만들었어요"); }, true);
+      return c;
+    }
+    if (S.claudeCandidate) {
+      c.appendChild(el("div", "sub", "클로드가 방에 들어왔어요. 방금 클로드에게 글을 보낸 것이 맞으면 눌러 주세요."));
+      button("클로드 연결", "claudeConnect", function () { runSetup({ connect_claude: S.claudeCandidate }, "클로드를 연결했어요"); }, true);
+      return c;
+    }
+    c.appendChild(el("div", "sub", "노션에서 '뮤피방-클로드' 연결을 만들어 대화방 표만 열어 준 뒤, 아래 글을 클로드에게 보내세요. 토큰은 들어 있지 않아요."));
+    button("전체 복사", "claudeCopy", function () { copyText(info.claude_message, "claudeText"); }, true);
+    button("클로드가 들어왔는지 보기", "claudeLook", function () {
+      refreshAll().then(function () { if (!S.claudeCandidate) toast("아직 들어오지 않았어요"); });
+    });
+    var pre = el("pre", "code", info.claude_message);
+    pre.id = "claudeText";
+    c.appendChild(pre);
+    return c;
+  }
+
   // ── 렌더: 관리 탭 ──
   function renderAdmin() {
     var area = $("adminArea");
@@ -1372,6 +1425,7 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
     c2.appendChild(el("h2", "", "지금 상태"));
     function kv(k, v) { var d = el("div", "kv"); d.appendChild(el("span", "", k)); d.appendChild(el("b", "", v)); c2.appendChild(d); }
     kv("마지막 확인 (뮤즈)", st ? ((st.muse_connected === false) ? "뮤즈 연결 전" : (st.last_muse_check_kst || "기록 없음")) : "-");
+    if (st && st.claude_connected) kv("마지막 확인 (클로드)", st.last_claude_check_kst || "기록 없음");
     kv("마지막 처리 (피클)", st ? (st.last_pickle_processed_kst || "기록 없음") : "-");
     kv("오늘 깨어남", st ? ((st.wake_today || 0) + "/" + (st.wake_limit || 20)) : "-");
     kv("오늘 쓴 글", st ? ((st.sent_today || 0) + "/" + (st.daily_limit || 40)) : "-");
@@ -1394,7 +1448,7 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
         again.addEventListener("click", function () {
           var rec = h.recipients || [];
           var to = "피클";
-          if (rec.indexOf("피클") >= 0 && rec.indexOf("뮤즈") >= 0) to = "둘 다";
+          if (rec.length > 1) to = "둘 다";
           else if (rec.indexOf("뮤즈") >= 0) to = "뮤즈";
           else if (h.sender === "뮤즈") to = "뮤즈";
           var kind = (h.kind === "질문" || h.kind === "인계" || h.kind === "공유") ? h.kind : "질문";
@@ -1503,18 +1557,21 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
       kv4("room.py", info.room_py_version + " · " + info.room_py_sha256.slice(0, 16) + "…");
       kv4("피클 연결 ID", info.creator_ids.pickle);
       kv4("뮤즈 연결 ID", info.creator_ids.muse || "연결 전");
+      if (info.creator_ids.claude) kv4("클로드 연결 ID", info.creator_ids.claude);
     }
     area.appendChild(c4);
+
+    if (ready) area.appendChild(claudeCard(info));
 
     // 5) 뮤즈에게 보낼 글
     var c5 = el("div", "card");
     c5.appendChild(el("h2", "", "뮤즈에게 보낼 글"));
-    c5.appendChild(el("div", "sub", "복사해서 뮤즈에게 보내세요. 토큰은 들어 있지 않아요."));
+    c5.appendChild(el("div", "sub", (museOn ? "앱을 새 판으로 바꿨거나 클로드를 연결했을 때 한 번 보내세요." : "복사해서 뮤즈에게 보내세요.") + " 토큰은 들어 있지 않아요."));
     var msgText = info ? info.muse_message : "";
     var copyBtn = el("button", "btn key", "전체 복사");
     copyBtn.type = "button";
     copyBtn.style.marginTop = "8px";
-    copyBtn.addEventListener("click", function () { copyText(msgText); });
+    copyBtn.addEventListener("click", function () { copyText(msgText, "museText"); });
     c5.appendChild(copyBtn);
     var pre = el("pre", "code", msgText || "노션에 방을 만들면 여기에 나타나요.");
     pre.id = "museText";
@@ -1560,6 +1617,7 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
     need_token_and_page: "토큰과 노션 페이지 주소를 모두 넣어 주세요",
     bad_app_password: "앱 비밀번호는 6자리 숫자여야 해요",
     muse_not_found: "뮤즈를 찾지 못했어요. 뮤즈가 연결을 마쳤는지 확인해 주세요",
+    claude_not_found: "클로드를 찾지 못했어요. 클로드가 연결을 마쳤는지 확인해 주세요",
     session_invalid: "화면을 새로고침해 주세요",
     notion_unknown: "노션 응답이 늦어요. 한 번 더 누르면 이어서 해요"
   };
@@ -1590,9 +1648,9 @@ a.link { color: var(--text); text-decoration: underline; text-underline-offset: 
     }
   }
 
-  function copyText(text) {
+  function copyText(text, id) {
     if (!text) { toast("복사할 내용이 없어요"); return; }
-    var pre = document.getElementById("museText");
+    var pre = document.getElementById(id);
     var ok = false;
     try {
       if (pre) {

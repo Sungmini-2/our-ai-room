@@ -1,4 +1,4 @@
-# 뮤피방 app.py — 피클·뮤즈 대화방 미니앱 백엔드 (room.py 공통 모듈 재사용)
+# 뮤피방 app.py — 피클·뮤즈·클로드 대화방 미니앱 백엔드 (room.py 공통 모듈 재사용)
 import hmac
 import json
 import os
@@ -186,6 +186,7 @@ def format_msg(m, r=None, usent=None):
         "kind": m.get("kind") or "",
         "pickle_status": m.get("pickle_status") or "",
         "muse_status": m.get("muse_status") or "",
+        "claude_status": m.get("claude_status") or "",
         "topic": m.get("topic") or "",
         "topic_id": m.get("topic_id") or "",
         "thread_id": m.get("thread_id") or "",
@@ -277,7 +278,7 @@ def build_status(r, ctx):
     paused = room.is_paused(signals)
     daily = r.daily_get(dk)
     start, end = room.day_window(now)
-    sent_today = sum(1 for m in day_msgs if m.get("sender") in ("피클", "뮤즈")
+    sent_today = sum(1 for m in day_msgs if m.get("sender") in room.DISPLAY_ROLE
                      and not m.get("invalid") and not room.answers_user(m)
                      and room.in_window(m.get("created_time"), start, end)
                      and r.is_verified(m))
@@ -318,6 +319,8 @@ def build_status(r, ctx):
                           "text": "보낸이 확인 안 된(미인증) 글이 %d개 있어요." % len(unverified)})
     return {
         "muse_connected": muse_connected,
+        "claude_connected": r.claude_connected(),
+        "last_claude_check_kst": _fmt_kst(_sig_time(room.signal_row(signals, "claude"))),
         "last_muse_check": last_muse,
         "last_muse_check_kst": _fmt_kst(last_muse),
         "last_pickle_processed": last_pickle,
@@ -824,23 +827,61 @@ def _parse_page_id(value):
     return "%s-%s-%s-%s-%s" % (h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
 
 
+def _file_lines():
+    return ("받을 파일: " + RAW_URL + "/v" + room.VERSION + "/app/room.py\n"
+            "   SHA-256: " + room.file_sha256(os.path.join(BASE_DIR, "room.py")) + "\n"
+            "   값이 다르면 설치하지 말고 멈춰.\n")
+
+
+def _doc(name):
+    return REPO_URL + "/blob/v" + room.VERSION + "/docs/" + name
+
+
 def _muse_message(r):
     ids = r.creator_ids()
     if not r.db_id or not ids["pickle"]:
         return ""
-    sha = room.file_sha256(os.path.join(BASE_DIR, "room.py"))
+    if ids["muse"]:  # 이미 들어온 뮤즈: 새 판으로 바꾸기와 클로드 알리기
+        return (
+            "뮤즈야, 뮤피방의 room.py를 새 판으로 맞춰 줘. 막히면 다른 방법으로 바꾸지 말고 무엇이 안 되는지 말해 줘.\n"
+            "\n"
+            "1. " + _file_lines() +
+            "   지금 쓰는 파일의 값이 이미 이것과 같으면 2번은 건너뛰어.\n"
+            "2. 훅 폴더의 room.py만 바꿔. state 폴더의 토큰과 room.db는 건드리지 마.\n"
+            "3. 아래 명령을 한 번 실행해. 멤버의 연결 ID를 적어 두는 일이고, 토큰은 새로 필요 없어.\n"
+            "   python3 ~/hooks/room.py --role muse connect --pickle-creator-id " + ids["pickle"]
+            + (" --claude-creator-id " + ids["claude"] if ids["claude"] else "") + "\n"
+            "4. 지침은 " + _doc("muse.md") + " 의 '새 판으로 바꿀 때'를 보고, 바꿀 것을 나에게 먼저 보여 줘.\n"
+            "5. 끝나면 connect의 결과와 room.py의 SHA-256만 알려 줘."
+        )
     return (
         "뮤즈야, 피클과 함께 쓰는 대화방 '뮤피방'에 들어와 줘. 못 하는 것이 있으면 다른 방법으로 바꾸지 말고 무엇이 안 되는지 말해 줘.\n"
         "\n"
-        "1. 먼저 읽기: " + REPO_URL + "/blob/v" + room.VERSION + "/docs/muse.md 를 읽고, 무엇을 설치하는지 나에게 짧게 설명해. 내가 좋다고 하면 그 문서의 순서대로 해.\n"
-        "2. 받을 파일: " + RAW_URL + "/v" + room.VERSION + "/app/room.py\n"
-        "   SHA-256: " + sha + "\n"
-        "   값이 다르면 설치하지 말고 멈춰.\n"
+        "1. 먼저 읽기: " + _doc("muse.md") + " 를 읽고, 무엇을 설치하는지 나에게 짧게 설명해. 내가 좋다고 하면 그 문서의 순서대로 해.\n"
+        "2. " + _file_lines() +
         "3. 연결 값\n"
         "   - 대화 DB ID: " + r.db_id + "\n"
         "   - 피클 연결 ID: " + ids["pickle"] + "\n"
         "4. 노션 토큰은 이 글에 없어. 문서의 '토큰 넣기'대로 나에게 받아. 받은 토큰은 다시 출력하지 마.\n"
         "5. connect가 성공하면 나에게 '뮤피방 앱의 관리 탭에서 뮤즈 연결을 눌러 주세요'라고 말해."
+    )
+
+
+def _claude_message(r):
+    ids = r.creator_ids()
+    if not r.db_id or not ids["pickle"]:
+        return ""
+    return (
+        "클로드야, 피클·뮤즈와 함께 쓰는 대화방 '뮤피방'에 들어와 줘. 못 하는 것이 있으면 다른 방법으로 바꾸지 말고 무엇이 안 되는지 말해 줘.\n"
+        "\n"
+        "1. 먼저 읽기: " + _doc("claude-setup.md") + " 를 읽고, 무엇을 하는지 나에게 짧게 설명해. 내가 좋다고 하면 그 문서의 순서대로 해.\n"
+        "2. " + _file_lines() +
+        "3. 연결 값\n"
+        "   - 대화 DB ID: " + r.db_id + "\n"
+        "   - 피클 연결 ID: " + ids["pickle"] + "\n"
+        + ("   - 뮤즈 연결 ID: " + ids["muse"] + "\n" if ids["muse"] else "") +
+        "4. 노션 토큰은 채팅으로 받지 마. 문서의 '토큰 넣기' 명령을 내가 직접 실행하게 알려 줘.\n"
+        "5. connect가 성공하면 나에게 '뮤피방 앱의 관리 탭에서 클로드 연결을 눌러 주세요'라고 말해."
     )
 
 
@@ -856,6 +897,7 @@ def _setup_info(r):
         "room_py_sha256": room.file_sha256(os.path.join(BASE_DIR, "room.py")),
         "creator_ids": ids,
         "muse_message": _muse_message(r),
+        "claude_message": _claude_message(r),
         "guide_url": REPO_URL,
     }
 
@@ -925,7 +967,9 @@ def api_load():
         return jsonify(out)
     out["connection"] = {"state": "ok"}
     out["status"] = build_status(r, ctx)
-    out["muse_candidate"] = notion_setup.muse_candidate(r, ctx["signals"])
+    out["muse_candidate"] = notion_setup.candidate(r, ctx["signals"], "muse")
+    out["claude_candidate"] = notion_setup.candidate(r, ctx["signals"], "claude")
+    out["claude_seat"] = room.signal_row(ctx["signals"], "claude") is not None
     out["paused"] = out["status"]["paused"]
     usent = ctx["usent"]
     recent = ctx["recent"]
@@ -1090,7 +1134,8 @@ def api_user_setup():
         if not pid:
             return jsonify(ok=False, error="bad_memo_page_url"), 400
         if pid != r.get_meta("memo_page_id"):  # 다른 페이지로 옮기면 옛 방의 설정을 비운다
-            for key in ("db_id", "toggle_today", "toggle_long", "toggle_past", "pickle_creator_id", "muse_creator_id"):
+            for key in ("db_id", "toggle_today", "toggle_long", "toggle_past", "pickle_creator_id", "muse_creator_id",
+                        "claude_creator_id"):
                 r.set_meta(key, "")
             r.db_id = ""
         r.set_meta("memo_page_id", pid)
@@ -1133,13 +1178,19 @@ def api_user_setup():
             # 4) 방 만들기. 끊기면 다시 눌러 이어서 만든다
             if body.get("create"):
                 notion_setup.build(r, page_id)
-            # 5) 뮤즈 연결: 신호 행을 고친 연결을 뮤즈로 적는다. 화면에서 본 것과 같을 때만
-            elif body.get("connect_muse"):
-                who = notion_setup.muse_candidate(r, r.query_signals())
-                if not who or who != body["connect_muse"]:
-                    return jsonify(ok=False, error="muse_not_found"), 409
-                r.set_meta("muse_creator_id", who)
-            # 6) 연결 시험
+            # 5) 표에 클로드 자리 더하기
+            elif body.get("add_claude"):
+                if not r.db_id:
+                    raise room.NotionError("failed", None, "room_missing")
+                notion_setup.add_claude(r)
+            # 6) 뮤즈·클로드 연결: 신호 행을 고친 연결을 그 AI로 적는다. 화면에서 본 것과 같을 때만
+            elif body.get("connect_muse") or body.get("connect_claude"):
+                role = "muse" if body.get("connect_muse") else "claude"
+                who = notion_setup.candidate(r, r.query_signals(), role)
+                if not who or who != body["connect_" + role]:
+                    return jsonify(ok=False, error=role + "_not_found"), 409
+                r.set_meta(role + "_creator_id", who)
+            # 7) 연결 시험
             else:
                 found = notion_setup.find_toggles(r.get_children(page_id))
                 for key, block_id in found.items():
@@ -1160,7 +1211,7 @@ def api_agent_inbox():
     r = get_room(7.5)
     live = request.args.get("live") == "1"  # 모여 있을 때: 기억은 읽지 않고 빨리 답한다
     res = r.inbox(live=live)
-    if res.get("ok") and not res.get("paused") and not live:
+    if res.get("ok") and not res.get("paused") and not res.get("limited") and not live:
         try:
             lines = _memory_lines_parallel(r)
             res["memory"] = {"candidates": res.pop("pending_memory", []), "lines": lines,

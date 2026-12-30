@@ -1,8 +1,9 @@
-# 뮤피방 room.py v1.7.2-s1 — 피클·뮤즈 대화방 공통 규칙 모듈 (Python 3.12 표준 라이브러리만 사용)
-VERSION = "1.7.2-s1"
+# 뮤피방 room.py v1.7.2-s2 — 피클·뮤즈·클로드 대화방 공통 규칙 모듈 (Python 3.12 표준 라이브러리만 사용)
+VERSION = "1.7.2-s2"
 
 import argparse
 import datetime
+import getpass
 import hashlib
 import hmac
 import http.client
@@ -35,28 +36,32 @@ DEFAULTS = {
     "stale_hours": 1.0,
     "live_idle_min": 10,  # 모여 있을 때 내 새 글이 이만큼 없으면 나간다
     "live_hold_sec": 180,  # 모여 있는 동안 자동 확인을 쉬게 하는 시간(계속 늘어난다)
+    "live_error_sec": 60,  # 모여 있을 때 방을 이만큼 계속 읽지 못하면 나간다
+    "claude_group_hours": 24,  # 여럿에게 보낸 글이 이만큼 지났으면 클로드는 답하지 않고 넘긴다
     "wake_phrase": "대화방에 볼 것이 있다",
     "heartbeat_min_interval_sec": 1800,
     # 보낸이 확인: '나'·'피클' 글은 뮤피방-피클 연결의 봇 ID, '뮤즈' 글은 뮤피방-뮤즈 연결의 봇 ID로 대조한다.
-    # 둘 다 연결할 때 room.db에 적힌다. 비어 있으면 그쪽 글은 처리하지 않는다.
+    # '클로드' 글은 뮤피방-클로드 연결의 봇 ID로 대조한다. 클로드는 연결하지 않아도 된다.
+    # 모두 연결할 때 room.db에 적힌다. 비어 있으면 그쪽 글은 처리하지 않는다.
     "pickle_creator_id": "",
     "muse_creator_id": "",
+    "claude_creator_id": "",
     # 피클이 앱 말고 자기 노션 연결로 쓴 글도 받아 주려면 그 연결의 봇 ID를 넣는다. 보통은 비워 둔다.
     "pickle_cli_creator_id": "",
 }
 
-ROLE_DISPLAY = {"pickle": "피클", "muse": "뮤즈"}
-DISPLAY_ROLE = {"피클": "pickle", "뮤즈": "muse"}
-STATUS_FIELD = {"pickle": "피클 상태", "muse": "뮤즈 상태"}
-STATUS_KEY = {"pickle": "pickle_status", "muse": "muse_status"}
-SENDER_COLUMN = {"피클": "pickle", "뮤즈": "muse"}
-SIGNAL_IDS = ("signal:pickle", "signal:muse", "signal:pause")
+ROLE_DISPLAY = {"pickle": "피클", "muse": "뮤즈", "claude": "클로드"}
+DISPLAY_ROLE = {name: role for role, name in ROLE_DISPLAY.items()}
+STATUS_FIELD = {role: name + " 상태" for role, name in ROLE_DISPLAY.items()}
+STATUS_KEY = {role: role + "_status" for role in ROLE_DISPLAY}
+SIGNAL_IDS = ("signal:pickle", "signal:muse", "signal:claude", "signal:pause")
 
 SEND_KINDS = ("질문", "인계", "공유", "관찰", "기억후보", "확인필요")
 WAKE_KINDS = ("질문", "인계")
 TASK_STATES = ("할 일", "예약 필요", "예약됨", "끝")
 MEMORY_STATES = ("후보", "요즘", "확인 전", "확정", "아님", "취소")
 BASIS_VALUES = ("기억해 달라고 함", "직접 들음", "확인함", "추측")
+WORK_MODE_RE = re.compile(r"^\s*\[\s*작업\s*모드")
 LIVE_END_RE = re.compile(r"^(?:이제\s*)?(?:끝|끝났어|끝내자|그만|그만하자|나가|나가자|해산|종료|여기까지)[\s!.~ㅎㅋ]*$")
 
 # 필수 민감 정보 필터 — 비밀번호·인증번호·카드번호·주민번호·API 키 모양이면 거절
@@ -424,6 +429,7 @@ def parse_page(page):
         "kind": sel("종류"),
         "pickle_status": sel("피클 상태"),
         "muse_status": sel("뮤즈 상태"),
+        "claude_status": sel("클로드 상태"),
         "topic": text("주제"),
         "topic_id": text("주제ID"),
         "thread_id": text("구간ID"),
@@ -476,6 +482,8 @@ def _role_defaults(role):
         if not dd:
             dd = _guess_pickle_dir()
         return {"data_dir": dd}
+    if role == "claude":
+        return {"data_dir": os.environ.get("ROOM_CLAUDE_STATE") or os.path.join(os.path.expanduser("~"), ".mupibang")}
     base = os.environ.get("ROOM_HOOKS_STATE") or os.path.expanduser("~/hooks/state")
     return {"data_dir": base}
 
@@ -502,8 +510,8 @@ class Room:
         if config:
             cfg.update(config)
         role = role or (config or {}).get("role") or os.environ.get("ROOM_ROLE") or "pickle"
-        if role not in ("pickle", "muse"):
-            raise ValueError("role must be 'pickle' or 'muse'")
+        if role not in ROLE_DISPLAY:
+            raise ValueError("role must be 'pickle', 'muse' or 'claude'")
         self.role = role
         self.display = ROLE_DISPLAY[role]
         if data_dir is None:
@@ -525,15 +533,19 @@ class Room:
         self.stale_hours = float(cfg["stale_hours"])
         self.live_idle_min = float(cfg["live_idle_min"])
         self.live_hold_sec = int(cfg["live_hold_sec"])
+        self.live_error_sec = float(cfg["live_error_sec"])
+        self.claude_group_hours = float(cfg["claude_group_hours"])
         self._cfg_creators = {
             "pickle": (cfg.get("pickle_creator_id") or "").strip(),
             "muse": (cfg.get("muse_creator_id") or "").strip(),
+            "claude": (cfg.get("claude_creator_id") or "").strip(),
             "pickle_cli": (cfg.get("pickle_cli_creator_id") or "").strip(),
         }
         self.heartbeat_min_interval = int(cfg.get("heartbeat_min_interval_sec") or 1800)
         self._creator_cache = None
         self._usent_cache = None
         self._sent_cache = None
+        self._live_error_at = None
         self.deadline = None
 
     # ── SQLite ───────────────────────────────────────────────────────
@@ -593,7 +605,7 @@ class Room:
         if self._creator_cache is None:
             out = {}
             for who, key in (("pickle", "pickle_creator_id"), ("muse", "muse_creator_id"),
-                             ("pickle_cli", "pickle_cli_creator_id")):
+                             ("claude", "claude_creator_id"), ("pickle_cli", "pickle_cli_creator_id")):
                 v = (self.get_meta(key) or "").strip()
                 if not v:
                     v = (self._cfg_creators.get(who) or "").strip()
@@ -633,12 +645,13 @@ class Room:
             if cb not in allowed:
                 return self._sender_result(False, "creator_mismatch", "보낸이 확인 안 됨 — '피클' 글을 만든 연결이 뮤피방-피클이 아니에요")
             return self._content_status(m)
-        if sender == "뮤즈":
-            mc = ids.get("muse") or ""
-            if not mc:
-                return self._sender_result(False, "muse_creator_unset", "보낸이 확인 안 됨 — 뮤즈 생성자 ID가 아직 설정되지 않았어요")
-            if cb != mc:
-                return self._sender_result(False, "creator_mismatch", "보낸이 확인 안 됨 — '뮤즈' 글을 만든 연결이 뮤피방-뮤즈가 아니에요")
+        if sender in ("뮤즈", "클로드"):
+            role = DISPLAY_ROLE[sender]
+            want = ids.get(role) or ""
+            if not want:
+                return self._sender_result(False, role + "_creator_unset", "보낸이 확인 안 됨 — %s 생성자 ID가 아직 설정되지 않았어요" % sender)
+            if cb != want:
+                return self._sender_result(False, "creator_mismatch", "보낸이 확인 안 됨 — '%s' 글을 만든 연결이 뮤피방-%s가 아니에요" % (sender, sender))
             return self._content_status(m)
         return self._sender_result(False, "unknown_sender", "보낸이 확인 안 됨 — 보낸이 값이 없어요")
 
@@ -653,7 +666,7 @@ class Room:
 
     def _content_status(self, m):
         """created_by는 글을 고쳐도 그대로다. 이쪽에서 보낸 글은 보낼 때의 해시와 대조하고,
-        상대가 보낸 글은 마지막으로 고친 연결이 우리 둘 가운데 하나인지 본다."""
+        상대가 보낸 글은 마지막으로 고친 연결이 이 방의 연결 가운데 하나인지 본다."""
         sender = m.get("sender") or ""
         mid = m.get("msg_id") or ""
         ids = self.creator_ids()
@@ -680,6 +693,14 @@ class Room:
     def muse_connected(self):
         """뮤즈 생성자 ID(muse_creator_id)가 설정되어 뮤즈가 연결된 상태인지."""
         return bool((self.creator_ids().get("muse") or "").strip())
+
+    def claude_connected(self):
+        """클로드는 연결하지 않아도 되는 멤버다. 연결 전에는 표에 '클로드 상태' 칸이 없을 수 있어 묻지도 쓰지도 않는다."""
+        return self.role == "claude" or bool((self.creator_ids().get("claude") or "").strip())
+
+    def members(self):
+        """지금 이 방에 있는 AI의 역할."""
+        return ("pickle", "muse", "claude") if self.claude_connected() else ("pickle", "muse")
 
     def daily_get(self, day_key):
         row = self._ro_one("SELECT * FROM daily WHERE day_key=?", (day_key,))
@@ -1140,9 +1161,9 @@ class Room:
         return [m for m in msgs if in_window(m.get("created_time"), start, end)]
 
     def query_pending(self):
-        """'대기' 글이 하나라도 있는 행(피클 상태=대기 OR 뮤즈 상태=대기, 무효 아님). 전체 pagination."""
+        """'대기' 글이 하나라도 있는 행(무효 아님). 전체 pagination."""
         flt = {"and": [
-            {"or": [self._f_select("피클 상태", "대기"), self._f_select("뮤즈 상태", "대기")]},
+            {"or": [self._f_select(STATUS_FIELD[role], "대기") for role in self.members()]},
             {"property": "종류", "select": {"does_not_equal": "신호"}},
             {"property": "무효", "checkbox": {"equals": False}},
         ]}
@@ -1302,10 +1323,9 @@ class Room:
             "받는이": self._p_multi(recipients),
             "종류": self._p_select(kind),
         }
-        if states.get("피클 상태"):
-            props["피클 상태"] = self._p_select(states["피클 상태"])
-        if states.get("뮤즈 상태"):
-            props["뮤즈 상태"] = self._p_select(states["뮤즈 상태"])
+        for field in STATUS_FIELD.values():
+            if states.get(field):
+                props[field] = self._p_select(states[field])
         if topic:
             props["주제"] = self._p_text(topic)
         if topic_id:
@@ -1490,11 +1510,30 @@ class Room:
         except (sqlite3.Error, OSError):
             pass
 
+    def _live_error(self, now, failed):
+        """방을 읽지 못한 때를 적어 두고, live_error_sec 넘게 이어졌으면 True. 상태 파일에 쓸 수 없으면 이 실행 안에서만 센다."""
+        first = self._live_error_at or parse_iso(self.get_meta("live_error_at", ""))
+        self._live_error_at = (first or now) if failed else None
+        if bool(first) != failed:
+            try:
+                self.set_meta("live_error_at", iso(now) if failed else "")
+            except (sqlite3.Error, OSError):
+                pass
+        return bool(failed and first and (now - first).total_seconds() >= self.live_error_sec)
+
     def live_state(self, since=""):
         """모여 있는 동안 한 번 본다. 노션에는 쓰지 않는다. since는 모이기 시작한 시각.
-        new = 답할 글이 있음, idle = 아직 없음, end = 나갈 때(내가 끝이라고 함 / 10분 조용함 / 멈춤 / 한도)."""
+        new = 답할 글이 있음, idle = 아직 없음, end = 나갈 때(내가 끝이라고 함 / 10분 조용함 / 멈춤 / 한도 / 계속 읽지 못함)."""
         now = now_kst()
         start = parse_iso(since) or now
+        if not since:
+            self._live_error(now, False)  # 지난번 모임의 오류는 잊는다
+
+        def failed(reason):
+            if self._live_error(now, True):
+                self._live_error(now, False)
+                return result("end", "notion_error")
+            return result("idle", reason)
 
         def result(state, reason):
             self._hold_live(0 if state == "end" else self.live_hold_sec)
@@ -1505,10 +1544,13 @@ class Room:
             return result("new", seen["reason"])
         if seen["reason"] in ("paused", "daily_limit"):
             return result("end", seen["reason"])
+        if seen["reason"].startswith("notion_"):
+            return failed(seen["reason"])
         try:
             recent, _ = self.query_recent(30)
         except NotionError as e:
-            return result("idle", self._notion_err(e))
+            return failed(self._notion_err(e))
+        self._live_error(now, False)
         last = start
         mine = [m for m in recent if m.get("sender") == "나" and not m.get("invalid") and self.is_verified(m)
                 and (parse_iso(m.get("created_time")) or start) > start]
@@ -1540,14 +1582,15 @@ class Room:
         if not msg_id:
             return {"ok": True, "role": self.role, "msg_id": "", "status": "not_found",
                     "state": "아직", "reason": "", "unverified_reply": False}
-        other_role = "muse" if self.role == "pickle" else "pickle"
-        other = ROLE_DISPLAY[other_role]
-        other_col = STATUS_KEY[other_role]
         try:
             found = self.find_by_msg_id(msg_id)
         except NotionError as e:
             return {"ok": False, "error": "notion_" + e.kind, "status": e.status, "msg_id": msg_id}
         orig = found[0] if found else None
+        asked = [DISPLAY_ROLE[x] for x in (orig or {}).get("recipients") or [] if DISPLAY_ROLE.get(x, self.role) != self.role]
+        other_role = asked[0] if asked else ("muse" if self.role == "pickle" else "pickle")
+        other = ROLE_DISPLAY[other_role]
+        other_col = STATUS_KEY[other_role]
         reply_id = "r:%s:%s" % (msg_id, other)
         try:
             replies = self.find_by_msg_id(reply_id)
@@ -1625,6 +1668,10 @@ class Room:
             return {"ok": True, "paused": True, "role": self.role, "run_id": None, "day_key": dk,
                     "leased": [], "reads": [], "threads": {}, "limits": limits,
                     "warnings": []}
+        if not live and self.role == "pickle" and self.daily_get(dk)["wake_count"] >= self.daily_wake_limit:
+            # check를 거치지 않고 inbox를 바로 불러도 하루 한도를 지킨다. 글은 '대기'로 남는다
+            return {"ok": True, "paused": False, "limited": "wake_limit", "role": self.role, "run_id": None, "day_key": dk,
+                    "leased": [], "reads": [], "threads": {}, "limits": self._limits(now), "warnings": []}
         my_col = STATUS_KEY[self.role]
         try:
             pending_all = self.query_pending()
@@ -1647,6 +1694,7 @@ class Room:
         run_id = "run-" + uuid.uuid4().hex[:12]
         warnings = []
         to_complete = []
+        passed = 0  # 클로드가 답하지 않고 넘긴 지난 단체 글
         to_hold = []
         leased = []
         con = self._connect()
@@ -1669,6 +1717,12 @@ class Room:
                     continue
                 if active_lease:
                     continue
+                if self.role == "claude" and len(m.get("recipients") or []) > 1:
+                    ct = parse_iso(m.get("created_time"))
+                    if ct and (now - ct).total_seconds() >= self.claude_group_hours * 3600:
+                        to_complete.append((m, "old_group"))
+                        passed += 1
+                        continue
                 attempts = int(lr["attempts"]) if lr else 0
                 if attempts >= 3:
                     to_hold.append(m)
@@ -1721,7 +1775,7 @@ class Room:
             except NotionError:
                 warnings.append("hold_failed:%s" % m["msg_id"])
 
-        if self.role == "muse":
+        if self.role != "pickle":
             self.heartbeat()
 
         leased_ids = {m["msg_id"] for m in leased}
@@ -1762,6 +1816,7 @@ class Room:
             "threads": threads,
             "recent": talk,
             "pending_memory": mem_ok,
+            "passed": passed,
             "limits": self._limits(now, wake_count=wake_count),
             "warnings": warnings,
         }
@@ -1850,12 +1905,16 @@ class Room:
             con.close()
 
         warnings = []
+        if action != "try":
+            thread_id = row["thread_id"]  # 이미 보낸 글이면 그때 쓴 대화 번호를 알려 준다
         if action == "already":
             res = {"ok": True, "msg_id": msg_id, "status": "보냄", "already": True}
         elif action == "verify":
             res = self._verify_unknown(msg_id, orig)
         else:
             res = self._create_or_find(msg_id, props)
+        if res.get("ok"):
+            res.setdefault("thread_id", thread_id)
         if res.get("ok") and orig is not None:
             # 5. 원본의 내 상태를 '완료'로. 실패해도 보냄은 유지.
             try:
@@ -1915,7 +1974,8 @@ class Room:
             return {"ok": False, "error": "unknown_outcome"}
         if found:
             self._set_outbox(msg_id, status="보냄")
-            return {"ok": True, "msg_id": msg_id, "status": "보냄", "already": True, "page_id": found[0]["page_id"]}
+            return {"ok": True, "msg_id": msg_id, "status": "보냄", "already": True, "page_id": found[0]["page_id"],
+                    "thread_id": found[0]["thread_id"]}
         try:
             created = self._create_message(msg_id, props)
         except NotionError as e:
@@ -1963,12 +2023,9 @@ class Room:
             return {"ok": False, "error": "thread_ended"}
         reply_id = "r:%s:%s" % (orig["msg_id"], self.display)
         recipients = [orig.get("sender") or "나"]
-        states = {}
-        st = "대기" if wake else "참고"
-        if "피클" in recipients and self.role != "pickle":
-            states["피클 상태"] = st
-        if "뮤즈" in recipients and self.role != "muse":
-            states["뮤즈 상태"] = st
+        # 작업 모드로 물은 쪽은 answer로 직접 답을 본다. 깨우면 이미 읽은 답을 나중에 또 처리하게 된다
+        st = "대기" if wake and not WORK_MODE_RE.match(orig.get("content") or "") else "참고"
+        states = {STATUS_FIELD[DISPLAY_ROLE[x]]: st for x in recipients if DISPLAY_ROLE.get(x, self.role) != self.role}
         props = self._message_props(
             reply_id, content, self.display, recipients, "답", states,
             topic=orig.get("topic", ""), topic_id=orig.get("topic_id", ""),
@@ -2075,8 +2132,10 @@ class Room:
         content = (content or "").strip()
         if kind not in SEND_KINDS:
             return {"ok": False, "error": "bad_kind"}
-        if to not in ("피클", "뮤즈", "나"):
+        if to != "나" and to not in DISPLAY_ROLE:
             return {"ok": False, "error": "bad_target"}
+        if to == "클로드" and not self.claude_connected():
+            return {"ok": False, "error": "claude_not_connected"}
         if to == self.display:
             return {"ok": False, "error": "self_target"}
         if not content:
@@ -2116,7 +2175,7 @@ class Room:
         topic_id = (topic_id or "").strip() or (cur.get("topic_id") if cur else "") or thread_id
         recipients = [to]
         states = {}
-        if to in ("피클", "뮤즈"):
+        if to in DISPLAY_ROLE:
             states[STATUS_FIELD[DISPLAY_ROLE[to]]] = "대기" if kind in WAKE_KINDS else "참고"
         if kind == "인계" and not task_status:
             task_status = "할 일"
@@ -2325,7 +2384,8 @@ class Room:
                 return {"ok": False, "error": "bad_msg_id"}
         else:
             msg_id = str(uuid.uuid4())
-        if to not in ("피클", "뮤즈", "둘 다"):
+        members = [ROLE_DISPLAY[role] for role in self.members()]
+        if to != "둘 다" and to not in members:
             return {"ok": False, "error": "bad_target"}
         if kind not in ("질문", "인계", "공유"):
             return {"ok": False, "error": "bad_kind"}
@@ -2373,13 +2433,9 @@ class Room:
         new_thread = str(uuid.uuid4())
         topic_id = (topic_id or "").strip() or (ref.get("topic_id") if ref else "") or new_thread
         topic = (topic or "").strip() or (ref.get("topic") if ref else "") or first_line(content, 40)
-        recipients = ["피클", "뮤즈"] if to == "둘 다" else [to]
+        recipients = members if to == "둘 다" else [to]  # '둘 다'는 화면의 '모두'다
         st = "대기" if kind in ("질문", "인계") else "참고"
-        states = {}
-        if "피클" in recipients:
-            states["피클 상태"] = st
-        if "뮤즈" in recipients:
-            states["뮤즈 상태"] = st
+        states = {STATUS_FIELD[DISPLAY_ROLE[x]]: st for x in recipients}
         props = self._message_props(msg_id, content, "나", recipients, kind, states,
                                     topic=topic, topic_id=topic_id, thread_id=new_thread,
                                     related=(reply_to or ""))
@@ -2407,7 +2463,7 @@ class Room:
             return {"ok": True, "already": True}
         cur = tmsgs[0] if tmsgs else None
         msg_id = str(uuid.uuid4())
-        props = self._message_props(msg_id, (text or "").strip()[:1500] or "대화 끝", "나", ["피클", "뮤즈"], "종료", {},
+        props = self._message_props(msg_id, (text or "").strip()[:1500] or "대화 끝", "나", [ROLE_DISPLAY[x] for x in self.members()], "종료", {},
                                     topic=(cur.get("topic") if cur else ""), topic_id=(cur.get("topic_id") if cur else ""),
                                     thread_id=thread_id)
         self.record_user_sent(msg_id)
@@ -2417,11 +2473,11 @@ class Room:
             return {"ok": False, "error": "notion_" + e.kind, "status": e.status}
         return {"ok": True, "msg_id": msg_id, "message": page}
 
-    # ── 뮤즈 확인 시각 (heartbeat) ────────────────────────────────
+    # ── 뮤즈·클로드 확인 시각 (heartbeat) ─────────────────────────
     def heartbeat(self, min_interval_sec=None, force=False):
-        """뮤즈 전용. signal:muse의 주제에 지금 시각(KST ISO)을 적는다. 30분 안에는 건너뛴다(--force로 강제)."""
-        if self.role != "muse":
-            return {"ok": False, "error": "muse_role_required"}
+        """뮤즈와 클로드가 쓴다. 내 신호 행의 주제에 지금 시각(KST ISO)을 적는다. 30분 안에는 건너뛴다(--force로 강제)."""
+        if self.role == "pickle":
+            return {"ok": False, "error": "not_for_pickle"}
         now = now_kst()
         if min_interval_sec is None:
             min_interval_sec = self.heartbeat_min_interval
@@ -2441,29 +2497,56 @@ class Room:
             return {"ok": False, "error": "signal_missing"}
         at, page_id = stamped
         self.set_meta("last_heartbeat", at)
-        return {"ok": True, "skipped": False, "updated": True, "signal": "muse", "at": at,
+        return {"ok": True, "skipped": False, "updated": True, "signal": self.role, "at": at,
                 "page_id": page_id}
 
 
-    # ── 뮤즈 연결 ────────────────────────────────────────────────────
-    def connect(self, pickle_creator_id):
-        """뮤즈 전용. 처음 한 번 부른다. DB가 열리는지 보고, 내 신호 행을 고쳐 내 봇 ID를 알아낸 뒤 room.db에 적는다."""
-        if self.role != "muse":
-            return {"ok": False, "error": "muse_role_required"}
+    # ── 뮤즈·클로드 연결 ─────────────────────────────────────────────
+    def connect(self, pickle_creator_id, muse_creator_id="", claude_creator_id=""):
+        """처음 한 번 부른다. DB가 열리는지 보고, 내 신호 행을 고쳐 내 봇 ID를 알아낸 뒤 room.db에 적는다.
+        나중에 멤버가 늘면 그 ID를 넣어 다시 부른다. 넣지 않은 ID는 있던 값을 그대로 둔다."""
+        if self.role == "pickle":
+            return {"ok": False, "error": "not_for_pickle"}
+        others = {"pickle": pickle_creator_id, "muse": muse_creator_id, "claude": claude_creator_id}
+        others = {role: v.strip() for role, v in others.items() if role != self.role and (v or "").strip()}
+        if "pickle" not in others:
+            return {"ok": False, "error": "pickle_creator_id_required"}
         try:
-            rows = self.find_by_msg_id("signal:muse")
+            rows = self.find_by_msg_id("signal:" + self.role)
             if not rows:
                 return {"ok": False, "error": "signal_missing"}
             at = iso()
             me = self._patch_page(rows[0]["page_id"], {"주제": self._p_text(at)})["last_edited_by"]
         except NotionError as e:
             return {"ok": False, "error": "notion_" + e.kind, "status": e.status, "code": e.code}
-        if me == pickle_creator_id:
-            return {"ok": False, "error": "same_token_as_pickle"}
-        for key, value in (("db_id", self.db_id), ("pickle_creator_id", pickle_creator_id),
-                           ("muse_creator_id", me), ("last_heartbeat", at)):
-            self.set_meta(key, value)
-        return {"ok": True, "muse_creator_id": me}
+        for role, value in others.items():
+            if me == value:
+                return {"ok": False, "error": "same_token_as_" + role}
+        self.set_meta("db_id", self.db_id)
+        self.set_meta(self.role + "_creator_id", me)
+        self.set_meta("last_heartbeat", at)
+        for role, value in others.items():
+            self.set_meta(role + "_creator_id", value)
+        self._creator_cache = None
+        return {"ok": True, self.role + "_creator_id": me}
+
+    def save_token(self, ask=None):
+        """토큰을 화면에 보이지 않게 받아 파일에 넣는다. 사람이 자기 터미널에서 직접 부른다."""
+        if self.role == "pickle":
+            return {"ok": False, "error": "not_for_pickle"}
+        if ask is None:
+            if not sys.stdin.isatty():
+                return {"ok": False, "error": "need_terminal"}
+            ask = getpass.getpass
+        tok = (ask("노션 토큰을 붙여 넣고 Enter (화면에 보이지 않습니다): ") or "").strip()
+        if len(tok) < 20 or not re.fullmatch(r"[A-Za-z0-9_\-]+", tok):
+            return {"ok": False, "error": "bad_token_format"}
+        os.makedirs(os.path.dirname(os.path.abspath(self.token_file)), exist_ok=True)
+        fd = os.open(self.token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tok)
+        os.chmod(self.token_file, 0o600)
+        return {"ok": True, "saved": self.token_file}
 
 
 # ── 모듈 공용 인스턴스 / 함수 인터페이스 ──────────────────────────────
@@ -2538,15 +2621,18 @@ def answer(msg_id):
 # ── CLI ──────────────────────────────────────────────────────────────
 def _build_parser():
     p = argparse.ArgumentParser(prog="room.py", description="뮤피방 공통 규칙 모듈 v" + VERSION)
-    p.add_argument("--role", choices=["pickle", "muse"], default=None)
+    p.add_argument("--role", choices=list(ROLE_DISPLAY), default=None)
     p.add_argument("--data-dir", default=None)
     p.add_argument("--state", default=None)
     p.add_argument("--token-file", default=None)
     p.add_argument("--db-id", default=None)
     sub = p.add_subparsers(dest="cmd")
     sub.add_parser("check")
-    sp = sub.add_parser("connect", help="뮤즈: 처음 한 번 방에 연결")
+    sp = sub.add_parser("connect", help="뮤즈·클로드: 처음 한 번 방에 연결")
     sp.add_argument("--pickle-creator-id", required=True)
+    sp.add_argument("--muse-creator-id", default="")
+    sp.add_argument("--claude-creator-id", default="")
+    sub.add_parser("save-token", help="사람이 직접: 노션 토큰을 화면에 보이지 않게 넣기")
     sp = sub.add_parser("wait", help="뮤피방 모여: 새 글이 오거나 끝날 때까지 기다림")
     sp.add_argument("--since", default="", help="첫 wait가 돌려준 since")
     sp.add_argument("--seconds", type=float, default=100)
@@ -2605,6 +2691,10 @@ def main(argv=None):
     if not args.cmd:
         parser.print_help()
         return 2
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")  # 윈도우 기본값(cp949)은 이모지를 내보내다 멈춘다
+    if getattr(args, "content", None) == "-":  # 줄바꿈이나 따옴표가 든 글은 표준 입력으로 받는다
+        args.content = sys.stdin.buffer.read().decode("utf-8")
     room = Room(role=args.role, data_dir=args.data_dir, state_path=args.state,
                 token_file=args.token_file, db_id=args.db_id)
     if args.cmd == "check":
@@ -2619,7 +2709,9 @@ def main(argv=None):
     if args.cmd == "inbox":
         res = room.inbox(live=args.live)
     elif args.cmd == "connect":
-        res = room.connect(args.pickle_creator_id)
+        res = room.connect(args.pickle_creator_id, args.muse_creator_id, args.claude_creator_id)
+    elif args.cmd == "save-token":
+        res = room.save_token()
     elif args.cmd == "wait":
         res = room.wait(args.since, args.seconds, args.interval)
     elif args.cmd == "reply":

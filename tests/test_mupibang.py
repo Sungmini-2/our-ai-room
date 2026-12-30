@@ -1,5 +1,7 @@
 """뮤피방 시험. 실행: python tests/test_mupibang.py  (Flask만 있으면 된다. 노션과 인터넷은 쓰지 않는다)"""
+import datetime
 import importlib
+import io
 import json
 import os
 import re
@@ -16,7 +18,7 @@ sys.path[:0] = [APP, HERE]
 import room
 from fake_notion import PAGE, FakeNotion
 
-PICKLE_TOKEN, MUSE_TOKEN = "ntn_" + "p" * 40, "ntn_" + "m" * 40
+PICKLE_TOKEN, MUSE_TOKEN, CLAUDE_TOKEN = ("ntn_" + x * 40 for x in "pmc")
 PAGE_URL = "https://app.notion.com/p/My-Cafe-" + PAGE.replace("-", "") + "?pvs=4"
 
 
@@ -51,6 +53,18 @@ class Base(unittest.TestCase):
             got = room.Room(role="muse", data_dir=d, db_id=info["db_id"]).connect(info["creator_ids"]["pickle"])
             self.assertTrue(got["ok"], got)
         return room.Room(role="muse", data_dir=d)
+
+    def agent(self, role, token):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "room.token"), "w") as f:
+            f.write(token)
+        return room.Room(role=role, data_dir=d, db_id=self.load()["setup_info"]["db_id"])
+
+    def clock(self, **delta):
+        """시계를 앞으로 돌린다."""
+        real = room.now_kst
+        self.addCleanup(setattr, room, "now_kst", real)
+        room.now_kst = lambda: real() + datetime.timedelta(**delta)
 
     def full(self):
         self.setup_room()
@@ -205,6 +219,207 @@ class Talk(Base):
         got = subprocess.run([sys.executable, os.path.join(APP, "room.py"), "--role", "pickle", "--data-dir",
                               tempfile.mkdtemp(), "check"], capture_output=True)
         self.assertEqual((got.returncode, got.stdout, got.stderr), (1, b"", b""))
+
+
+class Claude(Base):
+    def seat(self):
+        m = self.full()
+        self.assertTrue(self.post("/api/user/setup", add_claude=True)["ok"])
+        return m
+
+    def all_three(self):
+        m = self.seat()
+        ids = self.load()["setup_info"]["creator_ids"]
+        c = self.agent("claude", CLAUDE_TOKEN)
+        self.assertTrue(c.connect(ids["pickle"], ids["muse"])["ok"])
+        self.assertTrue(self.post("/api/user/setup", connect_claude=self.load()["claude_candidate"])["ok"])
+        self.assertTrue(m.connect(ids["pickle"], claude_creator_id="bot-claude")["ok"])
+        return m, c
+
+    def test_not_there_until_called(self):
+        """클로드를 부르기 전에는 표에도 글에도 클로드가 없다."""
+        self.full()
+        self.assertTrue(self.post("/api/user/send", to="둘 다", content="안녕")["ok"])
+        self.assertEqual(self.load()["messages"][0]["recipients"], ["피클", "뮤즈"])
+        self.assertNotIn("클로드", json.dumps(list(self.fake.dbs.values()), ensure_ascii=False))
+        self.assertEqual(self.post("/api/user/send", to="클로드", content="안녕")["error"], "bad_target")
+        self.assertEqual(self.post("/api/agent/send", kind="질문", to="클로드", content="안녕")["error"], "claude_not_connected")
+
+    def test_seat_keeps_everything(self):
+        self.full()
+        self.post("/api/user/send", to="둘 다", content="먼저 있던 글")
+        db = next(iter(self.fake.dbs))
+        self.fake.dbs[db]["보낸이"]["select"]["options"].append({"name": "내가 더한 것"})
+        before = json.dumps(self.load()["messages"], sort_keys=True)
+        self.fake.fail = ("POST", "/pages", room.NotionError("unknown", None, "timeout"))
+        self.assertFalse(self.post("/api/user/setup", add_claude=True)["ok"])
+        self.assertFalse(self.load()["claude_seat"])
+        for _ in range(2):
+            self.assertTrue(self.post("/api/user/setup", add_claude=True)["ok"])
+        self.assertEqual([o["name"] for o in self.fake.dbs[db]["보낸이"]["select"]["options"]], ["나", "피클", "뮤즈", "내가 더한 것", "클로드"])
+        self.assertEqual([o["name"] for o in self.fake.dbs[db]["받는이"]["multi_select"]["options"]], ["나", "피클", "뮤즈", "클로드"])
+        self.assertEqual(sum(1 for m in self.app.get_room().query_signals() if m["msg_id"] == "signal:claude"), 1)
+        self.assertEqual(json.dumps(self.load()["messages"], sort_keys=True), before)
+
+    def test_connect(self):
+        self.seat()
+        d = self.load()
+        self.assertEqual((d["claude_seat"], d["claude_candidate"]), (True, ""))
+        self.assertIn("bot-muse", d["setup_info"]["claude_message"])
+        for token, error in ((PICKLE_TOKEN, "same_token_as_pickle"), (MUSE_TOKEN, "same_token_as_muse")):
+            self.assertEqual(self.agent("claude", token).connect("bot-pickle", "bot-muse")["error"], error)
+            self.assertEqual(self.load()["claude_candidate"], "")
+        self.assertTrue(self.agent("claude", CLAUDE_TOKEN).connect("bot-pickle", "bot-muse")["ok"])
+        self.assertEqual(self.load()["claude_candidate"], "bot-claude")
+        self.assertEqual(self.post("/api/user/setup", connect_claude="bot-other")["error"], "claude_not_found")
+        self.assertNotIn("--claude-creator-id", self.load()["setup_info"]["muse_message"])
+        self.assertTrue(self.post("/api/user/setup", connect_claude="bot-claude")["ok"])
+        d = self.load()
+        self.assertTrue(d["status"]["claude_connected"])
+        self.assertIn("--claude-creator-id bot-claude", d["setup_info"]["muse_message"])
+
+    def test_connect_before_seat(self):
+        self.full()
+        self.assertEqual(self.agent("claude", CLAUDE_TOKEN).connect("bot-pickle")["error"], "signal_missing")
+
+    def test_everyone_answers_once(self):
+        """클로드가 먼저 답해도 피클과 뮤즈가 같은 글을 그대로 처리한다."""
+        m, c = self.all_three()
+        sent = self.post("/api/user/send", to="둘 다", content="의견 줘")
+        self.assertTrue(c.reply(c.inbox()["leased"][0]["lease_id"], sent["msg_id"], "클로드 의견")["ok"])
+        self.assertTrue(m.reply(m.inbox()["leased"][0]["lease_id"], sent["msg_id"], "뮤즈 의견")["ok"])
+        box = self.web.get("/api/agent/inbox").get_json()
+        self.assertTrue(self.post("/api/agent/reply", lease_id=box["leased"][0]["lease_id"], msg_id=sent["msg_id"], content="피클 의견")["ok"])
+        shown = self.load()["messages"]
+        self.assertEqual(sorted(x["sender"] for x in shown), ["나", "뮤즈", "클로드", "피클"])
+        self.assertTrue(all(x["verified"] for x in shown))
+        self.assertEqual([r.inbox()["leased"] for r in (m, c, self.app.get_room())], [[], [], []])
+
+    def test_final_review(self):
+        """피클이 부탁하고 클로드가 답한다. 뮤즈는 깨어나지 않는다."""
+        m, c = self.all_three()
+        q = self.post("/api/agent/send", kind="질문", to="클로드", content="완성본 검수해 줘")
+        look = lambda: self.web.get("/api/agent/answer?id=" + q["msg_id"]).get_json()
+        self.assertEqual(look()["state"], "아직")
+        self.assertTrue(c.reply(c.inbox()["leased"][0]["lease_id"], q["msg_id"], "고칠 점 1개")["ok"])
+        self.assertEqual((look()["state"], look()["content"]), ("답옴", "고칠 점 1개"))
+        self.assertFalse(m.check()["wake"])
+
+    def test_old_group_messages_pass(self):
+        """오래 부르지 않아도 지난 단체 글이 쌓이지 않는다. 클로드에게만 보낸 글은 남는다."""
+        _, c = self.all_three()
+        self.post("/api/user/send", to="둘 다", content="단체 글")
+        self.post("/api/user/send", to="클로드", content="클로드만")
+        self.clock(hours=25)
+        box = c.inbox()
+        self.assertEqual(([x["content"] for x in box["leased"]], box["passed"]), (["클로드만"], 1))
+
+    def test_nobody_else_can_be_claude(self):
+        m, c = self.all_three()
+        for who in (m, self.app.get_room()):
+            who._create_page(who._message_props(str(who.role) + "-forged", "나 클로드야", "클로드", ["피클", "뮤즈"], "질문",
+                                                {"피클 상태": "대기", "뮤즈 상태": "대기"}))
+        self.assertEqual(self.web.get("/api/agent/inbox").get_json()["leased"], [])
+        self.assertFalse(m.check()["wake"])
+
+    def test_claude_cannot_rewrite_my_words(self):
+        _, c = self.all_three()
+        sent = self.post("/api/user/send", to="피클", content="원래 내용")
+        c._patch_page(c.find_by_msg_id(sent["msg_id"])[0]["page_id"], {"내용": c._p_title("바꿔치기")})
+        self.assertEqual(self.web.get("/api/agent/inbox").get_json()["leased"], [])
+
+    def test_new_page_forgets_claude(self):
+        self.all_three()
+        self.post("/api/user/setup", memo_page_url="https://app.notion.com/p/" + "2" * 32)
+        self.assertEqual(self.app.get_room().creator_ids()["claude"], "")
+
+    def test_save_token(self):
+        c = room.Room(role="claude", data_dir=os.path.join(tempfile.mkdtemp(), "new"))
+        self.assertEqual(c.save_token(lambda _: 'abc" bad token here')["error"], "bad_token_format")
+        self.assertTrue(c.save_token(lambda _: " " + CLAUDE_TOKEN + "\n")["ok"])
+        self.assertEqual(c._token_value(), CLAUDE_TOKEN)
+        got = subprocess.run([sys.executable, os.path.join(APP, "room.py"), "--role", "claude", "--data-dir", tempfile.mkdtemp(),
+                              "save-token"], input=b"x", capture_output=True)
+        self.assertIn(b"need_terminal", got.stdout)
+
+
+    def test_command_line_on_windows(self):
+        """cp949 화면에서도 이모지가 든 글을 읽고, 표준 입력으로 여러 줄 글을 보낸다."""
+        _, c = self.all_three()
+        sent = self.post("/api/user/send", to="클로드", content="검수해 줘 😀")
+
+        def run(*argv, text=""):
+            keep = sys.stdin, sys.stdout
+            sys.stdin = io.TextIOWrapper(io.BytesIO(text.encode("utf-8")), encoding="cp949")
+            sys.stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp949")
+            try:
+                room.main(["--role", "claude", "--data-dir", c.data_dir, *argv])
+                sys.stdout.flush()
+                return json.loads(sys.stdout.buffer.getvalue().decode("utf-8"))
+            finally:
+                sys.stdin, sys.stdout = keep
+        item = run("inbox")["leased"][0]
+        self.assertEqual(item["content"], "검수해 줘 😀")
+        text = "첫 줄 `x` $(y)\n둘째 줄 \"따옴표\" 👍"
+        self.assertTrue(run("reply", "--lease-id", item["lease_id"], "--msg-id", sent["msg_id"], "--content", "-", text=text)["ok"])
+        self.assertEqual(self.load()["messages"][-1]["content"], text)
+
+
+class Work(Base):
+    def test_work_mode_answer_is_not_handled_twice(self):
+        m = self.full()
+        for text, state in (("[작업 모드] 초안이야", "참고"), ("[작업 모드 · 2차] 고쳤어", "참고"), ("그냥 질문", "대기")):
+            q = self.post("/api/agent/send", kind="질문", to="뮤즈", content=text)
+            m.reply(m.inbox()["leased"][0]["lease_id"], q["msg_id"], "답: " + text, wake=True)
+            got = [x for x in self.load()["messages"] if x["content"] == "답: " + text][0]
+            self.assertEqual(got["pickle_status"], state, text)
+            self.assertEqual(self.web.get("/api/agent/answer?id=" + q["msg_id"]).get_json()["state"], "답옴")
+
+    def test_same_thread_three_rounds(self):
+        self.full()
+        first = self.post("/api/agent/send", kind="질문", to="뮤즈", content="하나", msg_id="fixed-id-0001")
+        self.assertTrue(first["thread_id"])
+        again = self.post("/api/agent/send", kind="질문", to="뮤즈", content="하나", msg_id="fixed-id-0001")
+        self.assertEqual((again["already"], again["thread_id"]), (True, first["thread_id"]))
+        for want in (True, True, False):
+            got = self.post("/api/agent/send", kind="질문", to="뮤즈", content="다음", thread_id=first["thread_id"])
+            self.assertEqual(got["ok"], want, got)
+        self.assertEqual(got["error"], "thread_limit")
+
+    def test_inbox_keeps_daily_limit(self):
+        self.full()
+        r = self.app.get_room()
+        for i in range(r.daily_wake_limit):
+            self.post("/api/user/send", to="피클", content="글 %d" % i)
+            self.assertEqual(len(self.web.get("/api/agent/inbox").get_json()["leased"]), 1)
+        self.post("/api/user/send", to="피클", content="한도 뒤의 글")
+        box = self.web.get("/api/agent/inbox").get_json()
+        self.assertEqual((box["limited"], box["leased"]), ("wake_limit", []))
+        self.assertEqual([x["content"] for x in self.web.get("/api/agent/inbox?live=1").get_json()["leased"]], ["한도 뒤의 글"])
+
+    def test_gathering_ends_when_room_is_unreadable(self):
+        m = self.full()
+        real, down = room.Room.query_signals, [True]
+
+        def maybe(r):
+            if down[0]:
+                raise room.NotionError("unknown", None, "timeout")
+            return real(r)
+        self.addCleanup(setattr, room.Room, "query_signals", real)
+        room.Room.query_signals = maybe
+        since = m.live_state()["since"]
+        self.clock(seconds=40)
+        self.assertEqual(m.live_state(since)["state"], "idle")
+        down[0] = False
+        self.assertEqual(m.live_state(since)["state"], "idle")  # 돌아오면 처음부터 다시 센다
+        down[0] = True
+        self.clock(seconds=60)
+        self.assertEqual(m.live_state(since)["state"], "idle")
+        self.clock(seconds=61)
+        fresh = room.Room(role="muse", data_dir=m.data_dir)  # 명령줄은 부를 때마다 새로 시작한다
+        got = fresh.live_state(since)
+        self.assertEqual((got["state"], got["reason"]), ("end", "notion_error"))
+        self.assertEqual(fresh.live_state()["state"], "idle")
 
 
 class Memory(Base):
@@ -393,7 +608,7 @@ class Files(unittest.TestCase):
         for base, dirs, names in os.walk(ROOT):
             dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
             for n in names:
-                if n.endswith(".png"):
+                if n.endswith((".png", ".pyc")):
                     continue
                 with open(os.path.join(base, n), encoding="utf-8") as f:
                     text = f.read()

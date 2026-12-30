@@ -10,7 +10,8 @@ PAGE = "11111111-1111-1111-1111-111111111111"
 
 class FakeNotion:
     def __init__(self):
-        self.tokens = {"ntn_" + "p" * 40: "bot-pickle", "ntn_" + "m" * 40: "bot-muse"}
+        self.tokens = {"ntn_" + "p" * 40: "bot-pickle", "ntn_" + "m" * 40: "bot-muse",
+                       "ntn_" + "c" * 40: "bot-claude"}
         self.children = {PAGE: []}
         self.blocks = {}
         self.dbs = {}
@@ -69,6 +70,10 @@ class FakeNotion:
         if part[0] == "databases":
             if part[1] not in self.dbs:
                 raise room.NotionError("failed", 404, "http_404")
+            if len(part) == 2:  # 실제 노션처럼, 보낸 선택지 목록에 없는 것은 지운다
+                if method == "PATCH":
+                    self.dbs[part[1]] = {**self.dbs[part[1]], **body["properties"]}
+                return {"id": part[1], "properties": self.dbs[part[1]]}
             rows = [p for p in self.pages.values() if p["db"] == part[1] and self._match(p, body.get("filter"))]
             rows.sort(key=lambda p: p["seq"], reverse=(body.get("sorts") or [{}])[0].get("direction") == "descending")
             return {"results": rows[:body["page_size"]], "has_more": len(rows) > body["page_size"], "next_cursor": None}
